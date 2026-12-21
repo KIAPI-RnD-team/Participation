@@ -139,7 +139,7 @@ def main(xlsx, key, src):
     else:
         a, b = blocks[-1]["span"]
         assert html[a:b].endswith("}];")
-        html = html[:b - 1] + ",\n" + block + "];" + html[b:]
+        html = html[:b - 2] + ",\n" + block + "];" + html[b:]
     # 제목의 (N월) 표기를 최신 달로
     latest = max([x["key"] for x in blocks] + [key])
     html = re.sub(r"<title>(.*?)\(\d+월\)</title>", rf"<title>\1({int(latest[5:])}월)</title>", html, count=1)
