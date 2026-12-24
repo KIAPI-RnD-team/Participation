@@ -5,8 +5,9 @@
     pip install openpyxl cryptography
     python tools/update_month.py "<엑셀 경로>" 2026-12 "인건비관리(26년) 261210 · 12월 변경"
 
-· 엑셀의 「참여율」 시트만 읽는다. 이름·직급·과제별 참여율(%)·과제책임자만 뽑고,
-  금액이 들어 있는 다른 시트(인건비·사업비 등)는 열지 않는다.
+· 월별 현황은 엑셀의 「참여율」 시트에서 이름·직급·과제별 참여율(%)·과제책임자만 뽑는다.
+· 「연간참여현황」 탭은 과제별 시트의 이름·직위와 '참여율' 아래 월별 칸만 읽는다.
+  금액 칸과 금액 시트(인건비·사업비 등)는 읽지 않는다.
 · 같은 key(예: 2026-11)가 이미 있으면 그 달 덩어리를 바꾸고, 없으면 맨 뒤에 붙인다.
 · index.html 이 비밀번호로 잠겨 있으면 비밀번호를 물어보고(또는 환경변수 PAGE_PASSWORD),
   풀어서 고친 뒤 같은 비밀번호로 다시 잠근다.
@@ -73,6 +74,58 @@ def extract(path):
     people.sort(key=lambda x: x["name"])
     outside = {n: outside[n] for n in order if n in outside}
     return order, pi, kind, people, outside, notes
+
+
+def month_cols(rows):
+    """과제 시트의 '참여율' 아래 월 칸 → [(열, 월)]. 과제마다 시작 달이 달라 칸 제목으로 찾는다.
+    12월 뒤에 다시 나오는 1월~ 은 다음 해라 넣지 않는다."""
+    start = next(j for j, v in enumerate(rows[4]) if v == "참여율")
+    cols = []
+    for j in range(start, len(rows[5])):
+        m = re.fullmatch(r"\s*(\d+)월\s*", str(rows[5][j] or ""))
+        if not m or (cols and int(m.group(1)) <= cols[-1][1]):
+            break
+        cols.append((j, int(m.group(1))))
+    return cols
+
+
+def extract_year(path, year, src, prev):
+    """과제별 시트에서 사람마다 1~12월 참여율을 모은다. prev 는 지금 페이지의 YEARLY."""
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    sheet = list(wb["참여율"].iter_rows(values_only=True))
+    dept, role, d = {}, {}, None
+    for r in sheet[10:]:
+        if isinstance(r[0], str) and r[0].strip():
+            k = re.sub(r"\s", "", r[0])
+            if k.startswith("*"):
+                break
+            d = DEPT.get(k, k)
+        if isinstance(r[1], str) and d:
+            dept.setdefault(r[1], d)
+            role.setdefault(r[1], r[2])
+    # 퇴사 등으로 「참여율」 시트에서 빠진 사람의 본부는 페이지에 있던 값을 쓴다
+    old = {p["name"]: p["dept"] for p in prev.get("people", [])}
+    people = {}
+    for name in (h for h in sheet[4][3:] if isinstance(h, str) and h.startswith("(")):
+        rows = list(wb[name].iter_rows(values_only=True))
+        cols = month_cols(rows)
+        for r in rows[6:]:
+            who = r[2]
+            pct = {m: round(r[j] * 100) for j, m in cols if isinstance(r[j], (int, float)) and r[j]}
+            if not isinstance(who, str) or not pct:
+                continue
+            p = people.setdefault(who, {
+                "name": who, "role": ROLE_OVERRIDE.get(who, role.get(who, r[3])),
+                "dept": DEPT_OVERRIDE.get(who) or dept.get(who) or old.get(who) or "소속 확인", "projects": []})
+            p["projects"].append({"name": RENAME.get(name, name), "m": [pct.get(m, 0) for m in range(1, 13)]})
+    for p in people.values():
+        if p["dept"] == "소속 확인":
+            print(f"※ 본부를 알 수 없음: {p['name']} — 페이지의 YEARLY 에서 직접 고칠 것")
+    order = sorted(people.values(), key=lambda p: (p["dept"] != "전략기획", p["dept"], p["name"]))
+    return {"year": year, "src": src, "people": order}
+
+
+YEARLY = re.compile(r"^const YEARLY=(\{.*\});$", re.M)
 
 
 def parse_months(html):
@@ -143,6 +196,12 @@ def main(xlsx, key, src):
     # 제목의 (N월) 표기를 최신 달로
     latest = max([x["key"] for x in blocks] + [key])
     html = re.sub(r"<title>(.*?)\(\d+월\)</title>", rf"<title>\1({int(latest[5:])}월)</title>", html, count=1)
+    # 연간참여현황: 최신 달을 반영할 때만 갱신한다(지난 달 재반영에 예전 엑셀을 쓰면 되돌아가므로)
+    m = YEARLY.search(html)
+    if m and key == latest:
+        yearly = extract_year(xlsx, int(key[:4]), src, json.loads(m.group(1)))
+        html = html[:m.start(1)] + J(yearly) + html[m.end(1):]
+        print(f"연간참여현황 {key[:4]}년 갱신: {len(yearly['people'])}명")
     if locked:
         html = pagecrypt.encrypt(html, pw, salt)
     INDEX.write_text(html, encoding="utf-8")
