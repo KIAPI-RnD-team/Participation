@@ -63,8 +63,10 @@ def extract(path):
             people.append({"name": name, "role": ROLE_OVERRIDE.get(name, r[2]),
                            "total": float(sum(p for _, p in projs)),
                            "projects": [{"name": n, "pct": p} for n, p in projs]})
-            if len(r) > 31 and isinstance(r[31], str):
-                notes[name] = r[31]
+            # 비고(+10%(기업) 등) 칸은 과제 수에 따라 밀리므로 위치 대신 모양으로 찾는다
+            note = next((v for v in r[3:] if isinstance(v, str) and re.match(r"\+\d+%\(", v)), None)
+            if note:
+                notes[name] = note
         else:
             d = DEPT_OVERRIDE.get(name, dept)
             for n, p in projs:
@@ -90,7 +92,7 @@ def month_cols(rows):
 
 
 def extract_year(path, year, src, prev):
-    """과제별 시트에서 사람마다 1~12월 참여율을 모은다. prev 는 지금 페이지의 YEARLY."""
+    """과제별 시트에서 사람마다 1~12월 참여율을 모은다. prev 는 지금 페이지의 YEARS(연도별 목록)."""
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     sheet = list(wb["참여율"].iter_rows(values_only=True))
     dept, role, d = {}, {}, None
@@ -104,7 +106,7 @@ def extract_year(path, year, src, prev):
             dept.setdefault(r[1], d)
             role.setdefault(r[1], r[2])
     # 퇴사 등으로 「참여율」 시트에서 빠진 사람의 본부는 페이지에 있던 값을 쓴다
-    old = {p["name"]: p["dept"] for p in prev.get("people", [])}
+    old = {p["name"]: p["dept"] for y in prev for p in y["people"]}
     people = {}
     for name in (h for h in sheet[4][3:] if isinstance(h, str) and h.startswith("(")):
         rows = list(wb[name].iter_rows(values_only=True))
@@ -120,12 +122,12 @@ def extract_year(path, year, src, prev):
             p["projects"].append({"name": RENAME.get(name, name), "m": [pct.get(m, 0) for m in range(1, 13)]})
     for p in people.values():
         if p["dept"] == "소속 확인":
-            print(f"※ 본부를 알 수 없음: {p['name']} — 페이지의 YEARLY 에서 직접 고칠 것")
+            print(f"※ 본부를 알 수 없음: {p['name']} — 페이지의 YEARS 에서 직접 고칠 것")
     order = sorted(people.values(), key=lambda p: (p["dept"] != "전략기획", p["dept"], p["name"]))
     return {"year": year, "src": src, "people": order}
 
 
-YEARLY = re.compile(r"^const YEARLY=(\{.*\});$", re.M)
+YEARS = re.compile(r"^const YEARS=(\[.*\]);$", re.M)
 
 
 def parse_months(html):
@@ -197,10 +199,13 @@ def main(xlsx, key, src):
     latest = max([x["key"] for x in blocks] + [key])
     html = re.sub(r"<title>(.*?)\(\d+월\)</title>", rf"<title>\1({int(latest[5:])}월)</title>", html, count=1)
     # 연간참여현황: 최신 달을 반영할 때만 갱신한다(지난 달 재반영에 예전 엑셀을 쓰면 되돌아가므로)
-    m = YEARLY.search(html)
+    # 같은 해는 바꾸고, 새해면 지난해 표를 남긴 채 뒤에 붙인다.
+    m = YEARS.search(html)
     if m and key == latest:
-        yearly = extract_year(xlsx, int(key[:4]), src, json.loads(m.group(1)))
-        html = html[:m.start(1)] + J(yearly) + html[m.end(1):]
+        years = json.loads(m.group(1))
+        yearly = extract_year(xlsx, int(key[:4]), src, years)
+        years = sorted([y for y in years if y["year"] != yearly["year"]] + [yearly], key=lambda y: y["year"])
+        html = html[:m.start(1)] + J(years) + html[m.end(1):]
         print(f"연간참여현황 {key[:4]}년 갱신: {len(yearly['people'])}명")
     if locked:
         html = pagecrypt.encrypt(html, pw, salt)
